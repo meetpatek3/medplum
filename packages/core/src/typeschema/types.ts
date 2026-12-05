@@ -386,7 +386,7 @@ class StructureDefinitionParser {
     }
     field.slicing = {
       discriminator: (element.slicing?.discriminator ?? []).map((d) => {
-        if (d.type !== 'value' && d.type !== 'pattern' && d.type !== 'type') {
+        if (d.type !== 'value' && d.type !== 'pattern' && d.type !== 'type' && d.type !== 'profile') {
           throw new Error(`Unsupported slicing discriminator type: ${d.type}`);
         }
         return {

@@ -718,6 +718,19 @@ function matchesSpecifiedValue(value: TypedValue | TypedValue[], element: Intern
   return true;
 }
 
+/**
+ * Compares two canonical URLs, either of which may carry a |version: the same when the URLs are equal, and the
+ * versions too when both have one.
+ * @param a - A canonical URL.
+ * @param b - Another canonical URL.
+ * @returns True when they name the same definition.
+ */
+function sameCanonical(a: string, b: string): boolean {
+  const [urlA, versionA] = a.split('|');
+  const [urlB, versionB] = b.split('|');
+  return urlA === urlB && (!versionA || !versionB || versionA === versionB);
+}
+
 export function matchDiscriminant(
   value: TypedValue | TypedValue[] | undefined,
   discriminator: SliceDiscriminator,
@@ -733,13 +746,20 @@ export function matchDiscriminant(
   if (discriminator.path === '$this') {
     sliceElement = slice;
   } else {
-    sliceElement = (elements ?? slice.elements)[discriminator.path];
+    // A choice element is keyed by its name with [x], such as value[x] for a discriminator path of value
+    const sliceElements = elements ?? slice.elements;
+    sliceElement = sliceElements[discriminator.path] ?? sliceElements[discriminator.path + '[x]'];
   }
 
-  const sliceType = slice.type;
+  // The type at the discriminator's path: a slice of Bundle.entry discriminated by `resource` types the resource
+  const sliceType = sliceElement?.type ?? slice.type;
   switch (discriminator.type) {
     case 'value':
     case 'pattern':
+      if (value && !sliceElement && discriminator.path === 'url') {
+        // An extension slice may give its definition only as the type's profile, whose url is the extension's url
+        return sliceType.some((t) => t.code === 'Extension' && t.profile?.some((p) => sameCanonical(p, value.value)));
+      }
       if (!value || !sliceElement) {
         return false;
       }
@@ -762,7 +782,15 @@ export function matchDiscriminant(
         return false;
       }
       return sliceType.some((t) => t.code === value.type);
-    // Other discriminator types are not yet supported, see http://hl7.org/fhir/R4/profiling.html#discriminator
+    case 'profile':
+      // A resource matches when its meta.profile names a profile the slice requires. A reference cannot be followed
+      // here, so a path through resolve() matches nothing.
+      return Boolean(
+        value?.value?.meta?.profile?.some((url: string) =>
+          sliceType?.some((t) => t.profile?.some((p) => sameCanonical(p, url)))
+        )
+      );
+    // The exists discriminator is not yet supported, see http://hl7.org/fhir/R4/profiling.html#discriminator
   }
   // Default to no match
   return false;
