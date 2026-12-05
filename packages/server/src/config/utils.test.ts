@@ -21,6 +21,8 @@ describe('utils', () => {
     expect(isIntegerConfig('baseUrl')).toBe(false);
     expect(isIntegerConfig('port')).toBe(true);
     expect(isIntegerConfig('defaultMfaRateLimit')).toBe(true);
+    expect(isIntegerConfig('defaultLoginRateLimit')).toBe(true);
+    expect(isIntegerConfig('defaultMaxUserWebSocketSubscriptions')).toBe(true);
   });
 
   test('addDefaults sets maxSearchOffset default', () => {
@@ -61,6 +63,13 @@ describe('utils', () => {
         port: 12345,
       },
     });
+  });
+
+  test('setValue parses rate limits as integers', () => {
+    const config = {};
+    setValue(config, 'defaultLoginRateLimit', '60');
+    setValue(config, 'defaultMaxUserWebSocketSubscriptions', '50');
+    expect(config).toEqual({ defaultLoginRateLimit: 60, defaultMaxUserWebSocketSubscriptions: 50 });
   });
 
   test('setValue parses booleans', () => {
