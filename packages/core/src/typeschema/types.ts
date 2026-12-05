@@ -233,6 +233,15 @@ export function tryGetProfile(profileUrl: string): InternalTypeSchema | undefine
   return PROFILE_SCHEMAS_BY_URL[profileUrl];
 }
 
+interface SlicingContext {
+  field: SlicingRules;
+  current?: SliceDefinition;
+  /** The sliced element's path. */
+  path: string;
+  /** The sliced element's id. Its slices' ids start with this and a colon. */
+  id: string;
+}
+
 interface BackboneContext {
   type: InternalTypeSchema;
   path: string;
@@ -248,7 +257,9 @@ class StructureDefinitionParser {
   private readonly elementIndex: Record<string, ElementDefinition>;
   private index: number;
   private readonly resourceSchema: InternalTypeSchema;
-  private slicingContext: { field: SlicingRules; current?: SliceDefinition; path: string } | undefined;
+  private slicingContext: SlicingContext | undefined;
+  /** Slicing inside a slice, such as a complex extension's sub-extensions, innermost last. */
+  private readonly nestedSlicing: SlicingContext[] = [];
   private readonly innerTypes: InternalTypeSchema[];
   private backboneContext: BackboneContext | undefined;
 
@@ -291,9 +302,14 @@ class StructureDefinitionParser {
         this.parseSliceStart(element);
       } else if (element.id?.includes(':')) {
         // Slice element, part of some slice definition
-        if (this.slicingContext?.current) {
-          const path = elementPath(element, this.slicingContext.path);
-          this.slicingContext.current.elements[path] = this.parseElementDefinition(element);
+        const context = this.getSlicingContext(element);
+        if (context?.current) {
+          const field = this.parseElementDefinition(element);
+          context.current.elements[elementPath(element, context.path)] = field;
+          if (element.slicing) {
+            field.slicing = parseSlicingRules(element, true);
+            this.nestedSlicing.push({ field: field.slicing, path: element.path ?? '', id: element.id });
+          }
         }
       } else {
         // Normal field definition
@@ -384,21 +400,17 @@ class StructureDefinitionParser {
       // Extensions are always sliced by URL; don't start slicing context if no slices follow
       return;
     }
-    field.slicing = {
-      discriminator: (element.slicing?.discriminator ?? []).map((d) => {
-        if (d.type !== 'value' && d.type !== 'pattern' && d.type !== 'type') {
-          throw new Error(`Unsupported slicing discriminator type: ${d.type}`);
-        }
-        return {
-          path: d.path,
-          type: d.type,
-        };
-      }),
-      slices: [],
-      ordered: element.slicing?.ordered ?? false,
-      rule: element.slicing?.rules,
-    };
-    this.slicingContext = { field: field.slicing, path: element.path ?? '' };
+    field.slicing = parseSlicingRules(element);
+    this.slicingContext = { field: field.slicing, path: element.path ?? '', id: element.id ?? element.path ?? '' };
+  }
+
+  /**
+   * Returns the slicing an element inside a slice belongs to: the innermost one whose slices its id is under.
+   * @param element - An element whose id contains a slice name.
+   * @returns The slicing context.
+   */
+  private getSlicingContext(element: ElementDefinition): SlicingContext | undefined {
+    return this.nestedSlicing.findLast((c) => element.id?.startsWith(c.id + ':')) ?? this.slicingContext;
   }
 
   private checkFieldExit(element: ElementDefinition | undefined = undefined): void {
@@ -464,17 +476,18 @@ class StructureDefinitionParser {
   }
 
   private parseSliceStart(element: ElementDefinition): void {
-    if (!this.slicingContext) {
+    const context = this.getSlicingContext(element);
+    if (!context) {
       throw new Error(`Invalid slice start before discriminator: ${element.sliceName} (${element.id})`);
     }
 
-    this.slicingContext.current = {
+    context.current = {
       ...this.parseElementDefinition(element),
       name: element.sliceName ?? '',
       definition: element.definition,
       elements: {},
     };
-    this.slicingContext.field.slices.push(this.slicingContext.current);
+    context.field.slices.push(context.current);
   }
 
   private parseElementDefinitionType(ed: ElementDefinition): ElementType[] {
@@ -607,6 +620,30 @@ function firstValue(obj: TypedValue | TypedValue[] | undefined): TypedValue | un
   } else {
     return undefined;
   }
+}
+
+/**
+ * Reads an element's slicing.
+ * @param element - The sliced element.
+ * @param nested - True for slicing inside a slice. Its slice counts are not checked, so a discriminator the validator
+ * does not support only makes its slices match nothing, rather than failing the whole profile.
+ * @returns The slicing rules.
+ */
+function parseSlicingRules(element: ElementDefinition, nested = false): SlicingRules {
+  return {
+    discriminator: (element.slicing?.discriminator ?? []).map((d) => {
+      if (!nested && d.type !== 'value' && d.type !== 'pattern' && d.type !== 'type') {
+        throw new Error(`Unsupported slicing discriminator type: ${d.type}`);
+      }
+      return {
+        path: d.path,
+        type: d.type,
+      };
+    }),
+    slices: [],
+    ordered: element.slicing?.ordered ?? false,
+    rule: element.slicing?.rules,
+  };
 }
 
 function hasDefaultExtensionSlice(element: ElementDefinition): boolean {
