@@ -13,6 +13,10 @@ import { getProjectScopedUrl } from './util/url';
 export const wellKnownRouter = Router();
 
 wellKnownRouter.get('/jwks.json', (_req: Request, res: Response) => {
+  // Public keys, readable from any site: the SMART Health Cards specification requires CORS here
+  if (!res.get('Access-Control-Allow-Origin')) {
+    res.set('Access-Control-Allow-Origin', '*');
+  }
   res.status(200).json(getJwks());
 });
 

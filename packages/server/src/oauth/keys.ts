@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { OAuthSigningAlgorithm, Operator } from '@medplum/core';
+import type { WithId } from '@medplum/core';
+import { OAuthSigningAlgorithm, OperationOutcomeError, Operator, serverError } from '@medplum/core';
 import type { JsonWebKey } from '@medplum/fhirtypes';
 import type { JWK, JWSHeaderParameters, JWTPayload, JWTVerifyOptions } from 'jose';
-import { exportJWK, generateKeyPair, importJWK, jwtVerify, SignJWT } from 'jose';
+import { calculateJwkThumbprint, exportJWK, generateKeyPair, importJWK, jwtVerify, SignJWT } from 'jose';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ServerConfig } from '../config/utils';
+import { acquireAdvisoryLock, DatabaseMode, getDatabasePool, locks, withPoolClient } from '../database';
 import { getGlobalSystemRepo } from '../fhir/repo';
+import { GLOBAL_SHARD_ID } from '../fhir/sharding';
 import { globalLogger } from '../logger';
 
 /**
@@ -131,36 +134,51 @@ export async function initKeys(config: ServerConfig): Promise<void> {
     throw new Error('Missing issuer');
   }
 
-  const systemRepo = getGlobalSystemRepo();
-  const searchResult = await systemRepo.searchResources<JsonWebKey>({
-    resourceType: 'JsonWebKey',
-    filters: [{ code: 'active', operator: Operator.EQUALS, value: 'true' }],
-  });
+  // Servers that start together must not each create a key: the lock makes them take turns.
+  // withPoolClient closes the connection afterwards, which releases the lock.
+  jsonWebKeys = await withPoolClient(
+    async (client) => {
+      if (!(await acquireAdvisoryLock(client, locks.keys))) {
+        throw new Error('Failed to acquire key lock');
+      }
+      const systemRepo = getGlobalSystemRepo();
+      const keys = await systemRepo.searchResources<JsonWebKey>({
+        resourceType: 'JsonWebKey',
+        filters: [{ code: 'active', operator: Operator.EQUALS, value: 'true' }],
+      });
+      globalLogger.info(`Loaded ${keys.length} key(s) from the database`);
 
-  if (searchResult.length > 0) {
-    globalLogger.info(`Loaded ${searchResult.length} key(s) from the database`);
-    jsonWebKeys = searchResult;
-  } else {
-    // Generate a key pair
-    // https://github.com/panva/jose/blob/main/docs/key/generate_key_pair/functions/generateKeyPair.md
-    globalLogger.info('No keys found.  Creating new key...');
-    const keyResult = await generateKeyPair(PREFERRED_ALG, { extractable: true });
-    const jwk = await exportJWK(keyResult.privateKey);
-    const createResult = await systemRepo.createResource({
-      resourceType: 'JsonWebKey',
-      active: true,
-      alg: PREFERRED_ALG,
-      ...jwk,
-    });
-    jsonWebKeys = [createResult];
-  }
+      // Generate a key pair
+      // https://github.com/panva/jose/blob/main/docs/key/generate_key_pair/functions/generateKeyPair.md
+      const createKey = async (alg: string, healthCard: boolean): Promise<WithId<JsonWebKey>> => {
+        const jwk = await exportJWK((await generateKeyPair(alg, { extractable: true })).privateKey);
+        return systemRepo.createResource<JsonWebKey>({
+          resourceType: 'JsonWebKey',
+          active: true,
+          alg,
+          ...jwk,
+          ...(healthCard ? { use: 'sig', kid: await calculateJwkThumbprint(jwk) } : undefined),
+        });
+      };
+      if (!keys.some((key) => !isHealthCardKey(key))) {
+        globalLogger.info('No token signing key found.  Creating new key...');
+        keys.push(await createKey(PREFERRED_ALG, false));
+      }
+      if (!keys.some(isHealthCardKey)) {
+        globalLogger.info('No SMART Health Card key found.  Creating new key...');
+        keys.push(await createKey(OAuthSigningAlgorithm.ES256, true));
+      }
+      return keys;
+    },
+    getDatabasePool(DatabaseMode.WRITER, GLOBAL_SHARD_ID)
+  );
 
   // Convert our JsonWebKey array to JWKS
   for (const jwk of jsonWebKeys) {
     jwk.alg ??= LEGACY_DEFAULT_ALG;
 
     const publicKey: JWK = {
-      kid: jwk.id,
+      kid: jwk.kid ?? jwk.id,
       alg: jwk.alg,
       kty: jwk.kty,
       use: 'sig',
@@ -179,21 +197,47 @@ export async function initKeys(config: ServerConfig): Promise<void> {
     jwks.keys.push(publicKey);
 
     // Convert from JWK to PKCS and add to the collection of public keys
-    publicKeys[jwk.id as string] = await importJWK(publicKey);
+    // The SMART Health Card key signs only cards, so it never verifies a token
+    if (!isHealthCardKey(jwk)) {
+      publicKeys[jwk.id as string] = await importJWK(publicKey);
+    }
     allSigningKeys[jwk.id as string] = await importJWK({
       ...(jwk as JWK),
       use: 'sig',
     });
   }
 
-  // Use the first key as the signing key
-  jsonWebKey = jsonWebKeys[0];
-  defaultSigningKey = allSigningKeys[jsonWebKey.id as string];
+  // Use the first token key as the signing key
+  jsonWebKey = jsonWebKeys.find((key) => !isHealthCardKey(key));
+  defaultSigningKey = jsonWebKey && allSigningKeys[jsonWebKey.id as string];
+}
+
+/**
+ * Returns true for the key that signs SMART Health Cards.
+ * The SMART Health Cards specification requires an ES256 key whose kid is its JWK thumbprint (RFC 7638),
+ * so that key is the only one stored with a kid. Token keys use their resource id as kid, and never sign cards.
+ * @param key - The stored key.
+ * @returns True if the key signs SMART Health Cards.
+ */
+function isHealthCardKey(key: JsonWebKey): boolean {
+  return key.alg === OAuthSigningAlgorithm.ES256 && key.kid !== undefined;
+}
+
+/**
+ * Returns the key that signs SMART Health Cards, and its kid.
+ * @returns The private key and its kid.
+ */
+export function getHealthCardSigningKey(): { privateKey: KeyLike; kid: string } {
+  const jwk = jsonWebKeys.find(isHealthCardKey);
+  if (!jwk) {
+    throw new OperationOutcomeError(serverError(new Error('SMART Health Card signing key not initialized')));
+  }
+  return { privateKey: allSigningKeys[jwk.id as string], kid: jwk.kid as string };
 }
 
 /**
  * Returns the current set of active public keys.
- * These keys can be used to verify a JWT.
+ * These keys can be used to verify a JWT, except the SMART Health Card key, which verifies only cards.
  * @returns Array of public keys.
  */
 export function getJwks(): { keys: JWK[] } {
@@ -213,7 +257,7 @@ export function getSigningKey(alg?: string): KeyLike {
     return defaultSigningKey;
   }
 
-  const jwk = jsonWebKeys.find((key) => (key.alg ?? LEGACY_DEFAULT_ALG) === alg);
+  const jwk = jsonWebKeys.find((key) => !isHealthCardKey(key) && (key.alg ?? LEGACY_DEFAULT_ALG) === alg);
   const key = jwk?.id ? allSigningKeys[jwk.id] : undefined;
   if (!key) {
     throw new Error(`Signing key not found for alg: ${alg}`);

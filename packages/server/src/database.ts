@@ -54,6 +54,7 @@ export function getDatabasePool(mode: DatabaseMode, shardId: string): Pool {
 
 export const locks = {
   migration: 1,
+  keys: 2,
 };
 
 export async function initDatabase(serverConfig: ServerConfig): Promise<void> {

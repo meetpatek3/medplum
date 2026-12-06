@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isUUID } from '@medplum/core';
 import express from 'express';
+import { calculateJwkThumbprint } from 'jose';
 import request from 'supertest';
 import { initApp, shutdownApp } from './app';
 import { getConfig, loadTestConfig } from './config/loader';
@@ -29,8 +30,8 @@ describe('Well Known', () => {
 
     for (const key of keys) {
       expect(key.kid).toBeDefined();
-      expect(key.kid.length).toStrictEqual(36); // kid should be a UUID
-      expect(isUUID(key.kid)).toStrictEqual(true);
+      // kid should be a UUID, except for the SMART Health Card key, whose kid is its thumbprint
+      expect(isUUID(key.kid) || key.kid === (await calculateJwkThumbprint(key))).toStrictEqual(true);
       expect(key.alg).toMatch(/^(RS256|ES256|ES384)$/);
       expect(key.kty).toMatch(/^(RSA|EC)$/);
       expect(key.use).toStrictEqual('sig');

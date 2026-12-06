@@ -4,13 +4,23 @@ import { badRequest, ContentType, generateId } from '@medplum/core';
 import type { Binary, Bundle, Parameters, Patient, SmartHealthLink } from '@medplum/fhirtypes';
 import bcrypt from 'bcrypt';
 import express from 'express';
-import { base64url, CompactEncrypt, CompactSign, exportJWK, generateKeyPair } from 'jose';
-import { deflateRawSync } from 'node:zlib';
+import type { JWK } from 'jose';
+import {
+  base64url,
+  calculateJwkThumbprint,
+  CompactEncrypt,
+  CompactSign,
+  decodeProtectedHeader,
+  exportJWK,
+  generateKeyPair,
+} from 'jose';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import request from 'supertest';
 import { vi } from 'vitest';
 import { initApp, shutdownApp } from '../../app';
 import { loadTestConfig } from '../../config/loader';
 import type { KeyLike } from '../../oauth/keys';
+import { getJwks, getSigningKey } from '../../oauth/keys';
 import { createTestProject } from '../../test.setup';
 import type { Repository } from '../repo';
 import { SMART_HEALTH_LINK_PASSCODE_ATTEMPT_LIMIT } from './smarthealthlinks';
@@ -45,7 +55,22 @@ describe('SMART Health operations', () => {
     expect(getStringParameter(generateResponse.body, 'shcUri')).toMatch(/^shc:\//);
     expect(getStringParameter(generateResponse.body, 'file')).toContain('verifiableCredential');
     expect(getStringParameter(generateResponse.body, 'qrCodeDataUrl')).toMatch(/^data:image\/png;base64,/);
-    expect(getStringParameter(generateResponse.body, 'keyId')).toBeDefined();
+
+    // The SMART Health Cards specification: ES256, kid is the key's thumbprint, iss has no trailing slash
+    const header = decodeProtectedHeader(credential);
+    const jwksResponse = await request(app).get('/.well-known/jwks.json').set('Origin', 'https://verifier.example.com');
+    expect(jwksResponse.headers['access-control-allow-origin']).toBe('*');
+    const jwk = (jwksResponse.body.keys as JWK[]).find((key) => key.kid === header.kid) as JWK;
+    expect(header).toMatchObject({ alg: 'ES256', zip: 'DEF' });
+    expect(jwk).toMatchObject({ kty: 'EC', crv: 'P-256', alg: 'ES256', use: 'sig' });
+    expect(jwk.d).toBeUndefined();
+    expect(header.kid).toBe(await calculateJwkThumbprint(jwk));
+    expect(getStringParameter(generateResponse.body, 'keyId')).toBe(header.kid);
+    expect(generateResponse.body.parameter.find((p: { name: string }) => p.name === 'issuer').valueUri).toBe(
+      'http://localhost:8103'
+    );
+    const payload = JSON.parse(inflateRawSync(Buffer.from(credential.split('.')[1], 'base64url')).toString('utf8'));
+    expect(payload.iss).toBe('http://localhost:8103');
 
     const verifyResponse = await request(app)
       .post('/fhir/R4/$verify-smart-health-card')
@@ -54,6 +79,7 @@ describe('SMART Health operations', () => {
       .send({ credential });
     expect(verifyResponse).toHaveStatus(200);
     expect(getBooleanParameter(verifyResponse.body, 'valid')).toBe(true);
+    expect(getBooleanParameter(verifyResponse.body, 'issuerTrusted')).toBe(true);
 
     const bundle = JSON.parse(getStringParameter(verifyResponse.body, 'fhirBundle')) as Bundle;
     expect(bundle.resourceType).toBe('Bundle');
@@ -126,25 +152,14 @@ describe('SMART Health operations', () => {
     expect(missingPatientResponse).toHaveStatus(404);
   });
 
-  test('Verifies external SMART Health Card signatures without trusting issuer', async () => {
-    const issuer = 'https://issuer.example.com';
-    const { privateKey, publicKey } = await generateKeyPair('ES384', { extractable: true });
-    const publicJwk = await exportJWK(publicKey);
-    publicJwk.alg = 'ES384';
-    publicJwk.kid = 'external-key';
-    publicJwk.use = 'sig';
-
+  test('Still trusts a card the server signed before it moved to ES256', async () => {
     const credential = await createSmartHealthCardCredential({
-      issuer,
-      keyId: publicJwk.kid,
-      privateKey,
+      alg: 'ES384',
+      issuer: 'http://localhost:8103/',
+      keyId: getJwks().keys.find((key) => key.alg === 'ES384')?.kid as string,
+      privateKey: getSigningKey('ES384'),
       bundle: { resourceType: 'Bundle', type: 'collection' },
     });
-
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({ keys: [publicJwk] }),
-    } as Response);
 
     const verifyResponse = await request(app)
       .post('/fhir/R4/$verify-smart-health-card')
@@ -153,18 +168,71 @@ describe('SMART Health operations', () => {
       .send({ credential });
     expect(verifyResponse).toHaveStatus(200);
     expect(getBooleanParameter(verifyResponse.body, 'valid')).toBe(true);
-    expect(getBooleanParameter(verifyResponse.body, 'issuerTrusted')).toBe(false);
-    expect(getBooleanParameter(verifyResponse.body, 'verified')).toBe(false);
-    expect(fetchSpy).toHaveBeenCalledWith(
-      new URL('https://issuer.example.com/.well-known/jwks.json'),
-      expect.objectContaining({
-        redirect: 'error',
-        signal: expect.any(AbortSignal),
-      })
-    );
-
-    fetchSpy.mockRestore();
+    expect(getBooleanParameter(verifyResponse.body, 'issuerTrusted')).toBe(true);
   });
+
+  test('Refuses a card whose issuer is too long before checking it', async () => {
+    const { privateKey } = await generateKeyPair('ES256');
+    const credential = await createSmartHealthCardCredential({
+      alg: 'ES256',
+      issuer: '/'.repeat(100_000) + 'x',
+      keyId: 'any',
+      privateKey,
+      bundle: { resourceType: 'Bundle', type: 'collection' },
+    });
+
+    const verifyResponse = await request(app)
+      .post('/fhir/R4/$verify-smart-health-card')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.JSON)
+      .send({ credential });
+    expect(verifyResponse).toHaveStatus(400);
+    expect(verifyResponse.body).toMatchObject(badRequest('Invalid SMART Health Card issuer'));
+  });
+
+  test.each(['ES256', 'ES384'])(
+    'Verifies external %s SMART Health Card signatures without trusting issuer',
+    async (alg) => {
+      const issuer = 'https://issuer.example.com/smarthealth/issuer';
+      const { privateKey, publicKey } = await generateKeyPair(alg, { extractable: true });
+      const publicJwk = await exportJWK(publicKey);
+      publicJwk.alg = alg;
+      publicJwk.kid = 'external-key';
+      publicJwk.use = 'sig';
+
+      const credential = await createSmartHealthCardCredential({
+        alg,
+        issuer,
+        keyId: publicJwk.kid,
+        privateKey,
+        bundle: { resourceType: 'Bundle', type: 'collection' },
+      });
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        json: async () => ({ keys: [publicJwk] }),
+      } as Response);
+
+      const verifyResponse = await request(app)
+        .post('/fhir/R4/$verify-smart-health-card')
+        .set('Authorization', 'Bearer ' + accessToken)
+        .set('Content-Type', ContentType.JSON)
+        .send({ credential });
+      expect(verifyResponse).toHaveStatus(200);
+      expect(getBooleanParameter(verifyResponse.body, 'valid')).toBe(true);
+      expect(getBooleanParameter(verifyResponse.body, 'issuerTrusted')).toBe(false);
+      expect(getBooleanParameter(verifyResponse.body, 'verified')).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        new URL('https://issuer.example.com/smarthealth/issuer/.well-known/jwks.json'),
+        expect.objectContaining({
+          redirect: 'error',
+          signal: expect.any(AbortSignal),
+        })
+      );
+
+      fetchSpy.mockRestore();
+    }
+  );
 
   test('Generate manifest and resolve SMART Health Link', async () => {
     const patient = await createPatient();
@@ -988,6 +1056,7 @@ async function encryptSmartHealthLinkTestFile(
 }
 
 async function createSmartHealthCardCredential(options: {
+  alg: string;
   issuer: string;
   keyId: string;
   privateKey: KeyLike;
@@ -1005,6 +1074,6 @@ async function createSmartHealthCardCredential(options: {
     },
   };
   return new CompactSign(deflateRawSync(Buffer.from(JSON.stringify(payload))))
-    .setProtectedHeader({ alg: 'ES384', kid: options.keyId, zip: 'DEF' })
+    .setProtectedHeader({ alg: options.alg, kid: options.keyId, zip: 'DEF' })
     .sign(options.privateKey);
 }

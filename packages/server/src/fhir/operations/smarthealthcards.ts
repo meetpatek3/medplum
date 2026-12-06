@@ -3,7 +3,7 @@
 import { allOk, normalizeErrorString, OAuthSigningAlgorithm } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
 import type { Bundle, Patient, Resource } from '@medplum/fhirtypes';
-import type { JWK, ProtectedHeaderParameters } from 'jose';
+import type { JWK } from 'jose';
 import { CompactSign, compactVerify, decodeProtectedHeader, importJWK } from 'jose';
 import { promisify } from 'node:util';
 import { deflateRaw as deflateRawCb, inflateRaw as inflateRawCb } from 'node:zlib';
@@ -12,7 +12,7 @@ import { getConfig } from '../../config/loader';
 import { getAuthenticatedContext } from '../../context';
 import { getLogger } from '../../logger';
 import type { KeyLike } from '../../oauth/keys';
-import { getJwks, getSigningKey } from '../../oauth/keys';
+import { getHealthCardSigningKey, getJwks } from '../../oauth/keys';
 import { safeFetch } from '../../util/url';
 import { makeOperationDefinition } from './definitions';
 import { getPatientEverything } from './patienteverything';
@@ -20,19 +20,20 @@ import { buildOutputParameters, parseInputParameters } from './utils/parameters'
 
 const SHC_VC_TYPE = ['https://smarthealth.cards#health-card'];
 const FHIR_VERSION = '4.0.1';
-const SHC_SIGNING_ALG = OAuthSigningAlgorithm.ES384;
+const SHC_SIGNING_ALG = OAuthSigningAlgorithm.ES256;
+// The specification requires ES256. ES384 is also accepted, from any issuer, for the cards Medplum servers signed
+// before they moved to ES256.
+const SHC_VERIFY_ALGS: string[] = [OAuthSigningAlgorithm.ES256, OAuthSigningAlgorithm.ES384];
 
 // Upper bound on the decompressed size of a SMART Health Card payload. Guards against decompression bombs in
 // attacker-supplied credentials, since the payload is inflated before its signature can be verified.
 const SHC_MAX_DECOMPRESSED_SIZE = 8 * 1024 * 1024;
 
+// Upper bound on the length of a SMART Health Card issuer URL, checked before the signature.
+const SHC_MAX_ISSUER_LENGTH = 2048;
+
 const deflateRaw = promisify(deflateRawCb);
 const inflateRaw = promisify(inflateRawCb);
-
-interface SmartHealthCardSigningKey {
-  privateKey: KeyLike;
-  kid: string;
-}
 
 interface SmartHealthCardJwt {
   iss: string;
@@ -120,7 +121,7 @@ export async function generateSmartHealthCardHandler(req: FhirRequest): Promise<
       .map((s) => s.trim() as Resource['resourceType'])
       .filter(Boolean),
   });
-  const issuer = getConfig().issuer;
+  const issuer = getSmartHealthCardIssuer();
   const { credential, keyId } = await createSmartHealthCardCredential(bundle, issuer, params.exp);
   const shcUri = encodeSmartHealthCardUri(credential);
   const file = JSON.stringify(writeSmartHealthCardFile(credential));
@@ -152,17 +153,16 @@ export async function verifySmartHealthCardHandler(req: FhirRequest): Promise<Fh
   const params = parseInputParameters<VerifySmartHealthCardParams>(verifySmartHealthCardOperation, req);
   const credential = readSmartHealthCardCredential(params);
   const unverifiedPayload = await decodeSmartHealthCardPayload(credential);
+  const header = decodeProtectedHeader(credential);
   let issuerTrusted: boolean | undefined = undefined;
-  let header: ProtectedHeaderParameters | undefined = undefined;
   let valid = false;
   let error: string | undefined = undefined;
 
   try {
     ({ issuerTrusted } = await verifySmartHealthCardCredential(credential));
-    header = decodeProtectedHeader(credential);
     valid = true;
   } catch (err) {
-    getLogger().warn('SMART Health Card validation failed', { err });
+    getLogger().warn('SMART Health Card validation failed', { err, iss: unverifiedPayload.iss, kid: header.kid });
     error = normalizeErrorString(err);
   }
 
@@ -173,7 +173,7 @@ export async function verifySmartHealthCardHandler(req: FhirRequest): Promise<Fh
       issuerTrusted,
       verified: issuerTrusted,
       issuer: unverifiedPayload.iss,
-      keyId: header?.kid,
+      keyId: valid ? header.kid : undefined,
       fhirBundle: JSON.stringify(unverifiedPayload.vc.credentialSubject.fhirBundle),
       error,
     }),
@@ -193,7 +193,7 @@ async function createSmartHealthCardCredential(
   issuer: string,
   exp?: number
 ): Promise<{ credential: string; keyId: string }> {
-  const key = getSmartHealthCardSigningKey();
+  const key = getHealthCardSigningKey();
   const payload: SmartHealthCardJwt = {
     iss: issuer,
     nbf: Math.floor(Date.now() / 1000),
@@ -224,10 +224,7 @@ async function verifySmartHealthCardCredential(
 ): Promise<{ payload: SmartHealthCardJwt; issuerTrusted: boolean }> {
   const unverifiedPayload = await decodeSmartHealthCardPayload(credential);
   const { publicKey, issuerTrusted } = await getSmartHealthCardPublicKey(credential, unverifiedPayload.iss);
-  const { payload, protectedHeader } = await compactVerify(credential, publicKey);
-  if (protectedHeader.alg !== SHC_SIGNING_ALG) {
-    throw new Error('Unsupported SMART Health Card signing algorithm');
-  }
+  const { payload, protectedHeader } = await compactVerify(credential, publicKey, { algorithms: SHC_VERIFY_ALGS });
   const bytes =
     protectedHeader.zip === 'DEF' ? await inflateRaw(payload, { maxOutputLength: SHC_MAX_DECOMPRESSED_SIZE }) : payload;
   const jwt = JSON.parse(Buffer.from(bytes).toString('utf8')) as SmartHealthCardJwt;
@@ -240,14 +237,14 @@ async function verifySmartHealthCardCredential(
  *
  * @param payload - Decoded SMART Health Card JWT payload to validate.
  * @param options - Validation options, including whether to require the configured issuer.
- * @param options.requireTrustedIssuer - When true, requires the JWT `iss` claim to match the configured issuer URL; otherwise, allows any issuer.
+ * @param options.requireTrustedIssuer - When true, requires the JWT `iss` claim to match the configured issuer URL, ignoring a trailing slash; otherwise, allows any issuer.
  */
 function validateSmartHealthCardPayload(
   payload: SmartHealthCardJwt,
   options: { requireTrustedIssuer?: boolean } = {}
 ): void {
   const now = Math.floor(Date.now() / 1000);
-  if (options.requireTrustedIssuer && payload.iss !== getConfig().issuer) {
+  if (options.requireTrustedIssuer && !isLocalIssuer(payload.iss)) {
     throw new Error('Untrusted SMART Health Card issuer');
   }
   if (typeof payload.nbf !== 'number' || payload.nbf > now) {
@@ -341,29 +338,33 @@ function decodeSmartHealthCardUri(uri: string): string {
 }
 
 /**
- * Resolves the local private signing key and key ID for SMART Health Card issuance.
+ * Returns the issuer for SMART Health Cards: the server's issuer without a trailing slash, as the specification
+ * requires, because readers append `/.well-known/jwks.json` to it.
  *
- * @returns Private key and `kid` used to sign SMART Health Card credentials.
+ * @returns Issuer URL for the JWT `iss` claim.
  */
-function getSmartHealthCardSigningKey(): SmartHealthCardSigningKey {
-  const jwk = getSmartHealthCardSigningJwk();
-  return {
-    privateKey: getSigningKey(SHC_SIGNING_ALG),
-    kid: jwk.kid as string,
-  };
+function getSmartHealthCardIssuer(): string {
+  return withoutTrailingSlash(getConfig().issuer);
 }
 
 /**
- * Finds the local JWK metadata for the configured SMART Health Card signing algorithm.
+ * Returns true if the issuer is this server. Cards signed before the trailing slash was dropped still match.
  *
- * @returns JWK containing the signing key metadata.
+ * @param issuer - Issuer URL from a SMART Health Card.
+ * @returns True if the issuer is this server.
  */
-function getSmartHealthCardSigningJwk(): JWK {
-  const jwk = getJwks().keys.find((key) => key.alg === SHC_SIGNING_ALG);
-  if (!jwk?.kid) {
-    throw new Error(`Signing key not found for alg: ${SHC_SIGNING_ALG}`);
-  }
-  return jwk;
+function isLocalIssuer(issuer: string): boolean {
+  return withoutTrailingSlash(issuer) === getSmartHealthCardIssuer();
+}
+
+/**
+ * Removes one trailing slash from a URL.
+ *
+ * @param url - URL to trim.
+ * @returns The URL without a trailing slash.
+ */
+function withoutTrailingSlash(url: string): string {
+  return url.endsWith('/') ? url.slice(0, -1) : url;
 }
 
 /**
@@ -381,7 +382,11 @@ async function decodeSmartHealthCardPayload(credential: string): Promise<SmartHe
   const payload = Buffer.from(payloadPart, 'base64url');
   const bytes =
     header.zip === 'DEF' ? await inflateRaw(payload, { maxOutputLength: SHC_MAX_DECOMPRESSED_SIZE }) : payload;
-  return JSON.parse(Buffer.from(bytes).toString('utf8')) as SmartHealthCardJwt;
+  const jwt = JSON.parse(Buffer.from(bytes).toString('utf8')) as SmartHealthCardJwt;
+  if (typeof jwt.iss !== 'string' || jwt.iss.length > SHC_MAX_ISSUER_LENGTH) {
+    throw new Error('Invalid SMART Health Card issuer');
+  }
+  return jwt;
 }
 
 /**
@@ -398,26 +403,24 @@ async function getSmartHealthCardPublicKey(
   issuer: string
 ): Promise<{ publicKey: KeyLike; issuerTrusted: boolean }> {
   const header = decodeProtectedHeader(credential);
-  if (header.alg !== SHC_SIGNING_ALG) {
+  const alg = header.alg;
+  if (!alg || !SHC_VERIFY_ALGS.includes(alg)) {
     throw new Error('Unsupported SMART Health Card signing algorithm');
   }
   if (!header.kid) {
     throw new Error('Missing SMART Health Card key ID');
   }
-  const localJwk = getJwks().keys.find((key) => key.kid === header.kid && key.alg === SHC_SIGNING_ALG);
+  const localJwk = getJwks().keys.find((key) => key.kid === header.kid && key.alg === alg);
   if (localJwk) {
-    return {
-      publicKey: await importJWK(localJwk, SHC_SIGNING_ALG),
-      issuerTrusted: issuer === getConfig().issuer,
-    };
+    return { publicKey: await importJWK(localJwk, alg), issuerTrusted: isLocalIssuer(issuer) };
   }
   const externalJwk = (await getExternalSmartHealthCardJwks(issuer)).find(
-    (key) => key.kid === header.kid && key.alg === SHC_SIGNING_ALG
+    (key) => key.kid === header.kid && key.alg === alg
   );
   if (!externalJwk) {
     throw new Error('SMART Health Card key not found');
   }
-  return { publicKey: await importJWK(externalJwk, SHC_SIGNING_ALG), issuerTrusted: false };
+  return { publicKey: await importJWK(externalJwk, alg), issuerTrusted: false };
 }
 
 /**
@@ -427,8 +430,18 @@ async function getSmartHealthCardPublicKey(
  * @returns JWK array from the issuer JWKS document.
  */
 async function getExternalSmartHealthCardJwks(issuer: string): Promise<JWK[]> {
+  // The keys are at the issuer URL plus /.well-known/jwks.json, keeping any path the issuer has.
   const issuerUrl = new URL(issuer);
-  const jwksUrl = new URL('/.well-known/jwks.json', issuerUrl);
+  if (
+    issuerUrl.protocol !== 'https:' ||
+    issuerUrl.search ||
+    issuerUrl.hash ||
+    issuerUrl.username ||
+    issuerUrl.password
+  ) {
+    throw new Error('Invalid SMART Health Card issuer');
+  }
+  const jwksUrl = new URL(withoutTrailingSlash(issuerUrl.href) + '/.well-known/jwks.json');
   const response = await safeFetch(jwksUrl, { redirect: 'error', signal: AbortSignal.timeout(5000) });
   if (!response.ok) {
     throw new Error(`SMART Health Card issuer JWKS request failed: ${response.status}`);
