@@ -104,7 +104,7 @@ async function search(
   options?: FhirRouteOptions
 ): Promise<FhirResponse> {
   const { resourceType } = req.params;
-  const searchRequest = parseSearchRequest(resourceType as ResourceType, req.query);
+  const searchRequest = parseSearchRequest(resourceType as ResourceType, withoutEmptyValues(req.query));
   setSearchRepositoryMode(req, repo, searchRequest, options);
   const bundle = await repo.search(searchRequest);
   return [allOk, bundle];
@@ -117,7 +117,7 @@ async function searchMultipleTypes(
   _router: FhirRouter,
   options?: FhirRouteOptions
 ): Promise<FhirResponse> {
-  const searchRequest = parseSearchRequest('MultipleTypes', req.query);
+  const searchRequest = parseSearchRequest('MultipleTypes', withoutEmptyValues(req.query));
   if (!searchRequest.types || searchRequest.types.length === 0) {
     return [badRequest('No types specified')];
   }
@@ -135,10 +135,30 @@ async function searchByPost(
 ): Promise<FhirResponse> {
   const { resourceType } = req.params;
   const query = req.body as Record<string, string[] | string | undefined>;
-  const searchRequest = parseSearchRequest(resourceType as ResourceType, query);
+  const searchRequest = parseSearchRequest(resourceType as ResourceType, withoutEmptyValues(query));
   setSearchRepositoryMode(req, repo, searchRequest, options);
   const bundle = await repo.search(searchRequest);
   return [allOk, bundle];
+}
+
+/**
+ * Drops the empty values of a search's parameters: "empty parameters are not an error, they are just ignored by the
+ * server" (https://hl7.org/fhir/R4/search.html#errors). Only searches drop them. Conditional update, patch and delete,
+ * and If-None-Exist, keep them, so an empty criterion never widens to every resource.
+ * @param query - The search's parameters.
+ * @returns The parameters with their empty values left out.
+ */
+function withoutEmptyValues(
+  query: Record<string, string[] | string | undefined> | undefined
+): Record<string, string[] | string> {
+  const result: Record<string, string[] | string> = Object.create(null);
+  for (const [key, value] of Object.entries(query ?? {})) {
+    const values = (Array.isArray(value) ? value : [value]).filter((v): v is string => !!v);
+    if (values.length) {
+      result[key] = values;
+    }
+  }
+  return result;
 }
 
 function setSearchRepositoryMode(
