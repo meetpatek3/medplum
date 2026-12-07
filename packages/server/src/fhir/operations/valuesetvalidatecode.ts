@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
-import { OperationOutcomeError, allOk, badRequest } from '@medplum/core';
+import { OperationOutcomeError, allOk, badRequest, getStatus } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
 import type {
   CodeSystem,
@@ -82,24 +82,75 @@ export async function validateCodingInValueSet(
   valueSet: ValueSet,
   codings: Coding[]
 ): Promise<Coding | undefined> {
-  let found: Coding | undefined;
   if (valueSet.expansion && !valueSet.expansion.parameter) {
-    found = valueSet.expansion.contains?.find((e) => codings.some((c) => e.system === c.system && e.code === c.code));
-  } else if (valueSet.compose) {
-    for (const include of valueSet.compose.include) {
-      found = await findIncludedCode(repo, include, ...codings);
-      if (found) {
-        break;
-      }
+    const found = valueSet.expansion.contains?.find((e) =>
+      codings.some((c) => e.system === c.system && e.code === c.code)
+    );
+    return (
+      found &&
+      checkInCodeSystem(repo, { ...found, system: found.system ?? valueSet.compose?.include?.[0]?.system }, found)
+    );
+  }
+  // When a code matched an include but its code system does not have it, try the next include. A code with no system,
+  // such as Task.intent "order", matches the first include of R4's task-intent, which takes the whole task-intent code
+  // system, and the include that lists "order" comes later.
+  for (const include of valueSet.compose?.include ?? []) {
+    const found = await findIncludedCode(repo, include, ...codings);
+    const checked =
+      found &&
+      (await checkInCodeSystem(
+        repo,
+        found,
+        include.concept?.find((c) => c.code === found.code)
+      ));
+    if (checked) {
+      return checked;
     }
   }
-
-  const systemUrl = found?.system ?? valueSet.compose?.include?.[0]?.system;
-  if (found && systemUrl) {
-    const codeSystem = await findTerminologyResource<CodeSystem>(repo, 'CodeSystem', systemUrl).catch(() => undefined);
-    return validateCoding(repo, codeSystem && codeSystem.content !== 'example' ? codeSystem : systemUrl, found);
-  }
   return undefined;
+}
+
+/**
+ * Checks a code the value set takes against its code system.
+ * @param repo - The repository.
+ * @param found - The code, with the system of the include it matched.
+ * @param listed - The value set's own entry for the code, from its compose or its expansion, when it lists the code.
+ * @returns The code with its display; or undefined when it has no system, or when the server holds codes for its code
+ * system and the code is not one of them, or is not listed and the code system lacks it.
+ */
+async function checkInCodeSystem(
+  repo: Repository,
+  found: Coding,
+  listed?: Pick<Coding, 'display'>
+): Promise<Coding | undefined> {
+  if (!found.system) {
+    return undefined;
+  }
+  // Only "not found" (400) means no CodeSystem. Any other error, such as a serialization failure inside a
+  // transaction, goes to the caller, which can retry it.
+  const codeSystem = await findTerminologyResource<CodeSystem>(repo, 'CodeSystem', found.system).catch((err) => {
+    if (err instanceof OperationOutcomeError && getStatus(err.outcome) === 400) {
+      return undefined;
+    }
+    throw err;
+  });
+  const checked = await validateCoding(
+    repo,
+    codeSystem && codeSystem.content !== 'example' ? codeSystem : found.system,
+    found
+  );
+  if (checked || !listed || !codeSystem) {
+    return checked;
+  }
+  // A code the value set lists by name is in it while the server holds none of its code system's codes, such as UCUM's
+  // "d" in R4's units-of-time: HL7 Terminology publishes UCUM, SNOMED CT and LOINC as empty "not-present" CodeSystems.
+  // Once codes are loaded, a listed code must be one of them.
+  const anyCode = await new SelectQuery('Coding')
+    .column('id')
+    .where('system', '=', codeSystem.id)
+    .limit(1)
+    .execute(repo.getDatabaseClient(repoAccess.sqlRead('CodeSystem', { source: 'valuesetvalidatecode.anyCode' })));
+  return anyCode.length ? undefined : { ...found, display: listed.display ?? found.display };
 }
 
 async function findIncludedCode(

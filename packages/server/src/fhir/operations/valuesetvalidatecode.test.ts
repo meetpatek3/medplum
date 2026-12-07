@@ -446,6 +446,98 @@ describe('ValueSet validate-code', () => {
     ]);
   });
 
+  test('Tries the next include when a whole code system does not have a system-less code', async () => {
+    // The shape of R4's task-intent: all of one code system, then a list from another that has the code
+    const whole = 'http://example.com/whole-' + randomUUID();
+    const listed = 'http://example.com/listed-' + randomUUID();
+    for (const [url, code] of [
+      [whole, 'unknown'],
+      [listed, 'order'],
+    ]) {
+      const res = await request(app)
+        .post('/fhir/R4/CodeSystem')
+        .set('Authorization', 'Bearer ' + accessToken)
+        .send({ resourceType: 'CodeSystem', url, status: 'active', content: 'complete', concept: [{ code }] });
+      expect(res).toHaveStatus(201);
+    }
+    const vs = await request(app)
+      .post('/fhir/R4/ValueSet')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .send({
+        resourceType: 'ValueSet',
+        url: 'http://example.com/intent-' + randomUUID(),
+        status: 'active',
+        compose: { include: [{ system: whole }, { system: listed, concept: [{ code: 'order' }] }] },
+      } satisfies ValueSet);
+    expect(vs).toHaveStatus(201);
+
+    const validate = async (code: string): Promise<boolean> =>
+      (
+        await request(app)
+          .post('/fhir/R4/ValueSet/$validate-code')
+          .set('Authorization', 'Bearer ' + accessToken)
+          .send({
+            resourceType: 'Parameters',
+            parameter: [
+              { name: 'url', valueUri: vs.body.url },
+              { name: 'coding', valueCoding: { code } },
+            ],
+          })
+      ).body.parameter[0].valueBoolean;
+    expect(await validate('order')).toBe(true);
+    expect(await validate('unknown')).toBe(true);
+    expect(await validate('plan')).toBe(false);
+  });
+
+  test('Takes a listed code while the server holds none of its code system codes', async () => {
+    // HL7 Terminology publishes UCUM with content not-present, and R4's units-of-time lists UCUM's "d"
+    const post = async (resource: CodeSystem | ValueSet): Promise<string> => {
+      const res = await request(app)
+        .post(`/fhir/R4/${resource.resourceType}`)
+        .set('Authorization', 'Bearer ' + accessToken)
+        .send(resource);
+      expect(res).toHaveStatus(201);
+      return res.body.url;
+    };
+    const validate = async (url: string, system: string, code: string): Promise<ParametersParameter[]> =>
+      (
+        await request(app)
+          .get(`/fhir/R4/ValueSet/$validate-code?url=${url}&system=${system}&code=${code}`)
+          .set('Authorization', 'Bearer ' + accessToken)
+      ).body.parameter;
+    const listing = async (system: string): Promise<string> =>
+      post({
+        resourceType: 'ValueSet',
+        url: 'http://example.com/time-' + randomUUID(),
+        status: 'active',
+        compose: { include: [{ system, concept: [{ code: 'd', display: 'day' }, { code: 'wk' }] }] },
+      });
+    const DAY = [
+      { name: 'result', valueBoolean: true },
+      { name: 'display', valueString: 'day' },
+    ];
+    const NO = [{ name: 'result', valueBoolean: false }];
+
+    const placeholder = 'http://example.com/placeholder-' + randomUUID();
+    await post({ resourceType: 'CodeSystem', url: placeholder, status: 'active', content: 'not-present' });
+    const days = await listing(placeholder);
+    expect(await validate(days, placeholder, 'd')).toContainExactly(DAY);
+    expect(await validate(days, placeholder, 'mo')).toContainExactly(NO);
+
+    // Once the server holds some of its codes (loaded by $import, or a fragment), a listed code must be one of them
+    const loaded = 'http://example.com/loaded-' + randomUUID();
+    await post({
+      resourceType: 'CodeSystem',
+      url: loaded,
+      status: 'active',
+      content: 'fragment',
+      concept: [{ code: 'wk' }],
+    });
+    const weeks = await listing(loaded);
+    expect((await validate(weeks, loaded, 'wk'))[0]).toStrictEqual({ name: 'result', valueBoolean: true });
+    expect(await validate(weeks, loaded, 'd')).toContainExactly(NO);
+  });
+
   test('Falls back to validating system URL when CodeSystem unavailable', async () => {
     const system = 'http://example.com/other-codes-' + randomUUID();
     const res = await request(app)
